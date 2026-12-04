@@ -1,7 +1,7 @@
 """
 update_listings.py
-Fetches https://www.idxhome.com/featured/98967, parses the listings,
-and rewrites marker blocks in three HTML files:
+Fetches https://www.idxhome.com/featured/98967 (ALL pages, ?pg=0, ?pg=1, ...),
+parses the listings, and rewrites marker blocks in three HTML files:
   1. buying/listings/index.html        — all listings (no limit)
   2. index.html                        — homepage, first 3 only
   3. buying/buying-strategy-guide/index.html — next 3 (listings 4-6, no homepage overlap)
@@ -9,11 +9,13 @@ and rewrites marker blocks in three HTML files:
 
 import re
 import sys
+import time
 import requests
 from bs4 import BeautifulSoup
 
 # ── Config ────────────────────────────────────────────────────────────────────
-IDX_URL = "https://www.idxhome.com/featured/98967"
+IDX_URL   = "https://www.idxhome.com/featured/98967"
+MAX_PAGES = 20   # safety cap so a pagination quirk can never loop forever
 
 TARGETS = [
     {
@@ -80,17 +82,25 @@ def listing_type(l):
     return "residential", "Residential"
 
 # ── Fetch & parse ─────────────────────────────────────────────────────────────
-def fetch_listings():
+def fetch_page(page_num):
+    """Fetch one page of the featured listings. idxhome pagination is
+    zero-based: ?pg=0 is page 1, ?pg=1 is page 2, and so on.
+    Exits with an error if the request fails, so a failed page 2 can never
+    silently drop listings from the site."""
+    url = f"{IDX_URL}?pg={page_num}"
     try:
-        r = requests.get(IDX_URL, headers=HEADERS, timeout=20)
+        r = requests.get(url, headers=HEADERS, timeout=20)
         r.raise_for_status()
     except Exception as e:
-        print(f"ERROR fetching IDX page: {e}")
+        print(f"ERROR fetching {url}: {e}")
         sys.exit(1)
+    return BeautifulSoup(r.text, "html.parser")
 
-    soup = BeautifulSoup(r.text, "html.parser")
+
+def parse_page(soup, seen):
+    """Parse every listing on one results page. `seen` is shared across pages
+    so the same listing is never added twice."""
     listings = []
-    seen = set()
 
     for link_el in soup.select("a[href*='/homes/98967']"):
         href = link_el["href"]
@@ -154,21 +164,12 @@ def fetch_listings():
         mls_match = re.search(r"/(\d{7,9})$", href)
         mls_num   = mls_match.group(1) if mls_match else ""
 
-        # ── Image (FIXED) ────────────────────────────────────────────────
-        # Root cause: this listing's info (price/beds/sqft) and its photo
-        # live in SIBLING columns, not one inside the other. The
-        # "container" found above is just the narrow info-column —
-        # climbing stopped as soon as it saw "Beds:"/"$", which happens
-        # before reaching the shared ancestor that also holds the photo.
-        # So container.select_one("img...") was searching a branch of
-        # the DOM that never had an <img> in it.
-        #
-        # Fix: don't rely on DOM position at all. Every photo URL from
-        # idxhome embeds this exact listing's MLS number
-        # (e.g. .../images/MRD12729857/...), and we already have that
-        # number from the URL. So search the WHOLE page for the image
-        # tagged with this listing's MLS number — guaranteed correct
-        # regardless of how nested/columned the layout is.
+        # ── Image ────────────────────────────────────────────────────────
+        # A listing's info (price/beds/sqft) and its photo live in SIBLING
+        # columns, so the "container" found above often has no <img> in it.
+        # Every photo URL from idxhome embeds this listing's MLS number
+        # (e.g. .../images/MRD12729857/...), so search the WHOLE page for
+        # the image tagged with it — correct regardless of layout nesting.
         img_el = None
         if mls_num:
             img_el = soup.select_one(f"img[src*='MRD{mls_num}']")
@@ -188,8 +189,7 @@ def fetch_listings():
             sep = "&" if "?" in img_src else "?"
             img_src = f"{img_src}{sep}width=800&height=800"
 
-        # Debug line — shows up in the GitHub Actions log for this step,
-        # so you can see per-listing whether an image was found.
+        # Debug line — shows up in the GitHub Actions log for this step.
         print(f"  {street}: mls={mls_num or '—'}, img_src={'FOUND' if img_src else 'MISSING'}")
         # ────────────────────────────────────────────────────────────────
 
@@ -215,6 +215,41 @@ def fetch_listings():
 
     return listings
 
+
+def fetch_listings():
+    """Walk ?pg=0, ?pg=1, ... until we've collected every result.
+    Stops when: we reach the page's reported "N Results" total, a page
+    returns no new listings, or MAX_PAGES is hit."""
+    listings = []
+    seen     = set()
+    total    = None
+
+    for page_num in range(MAX_PAGES):
+        soup = fetch_page(page_num)
+
+        if total is None:
+            m = re.search(r"(\d+)\s+Results", soup.get_text(" ", strip=True))
+            total = int(m.group(1)) if m else None
+            print(f"IDX reports {total if total is not None else 'an unknown number of'} result(s).")
+
+        print(f"Page {page_num + 1} (?pg={page_num}):")
+        new = parse_page(soup, seen)
+        print(f"  → {len(new)} new listing(s) on this page")
+
+        if not new:
+            break
+        listings.extend(new)
+
+        if total is not None and len(listings) >= total:
+            break
+
+        time.sleep(1)   # be polite between page requests
+
+    if total is not None and len(listings) != total:
+        print(f"WARN: IDX reported {total} result(s) but parsed {len(listings)}.")
+
+    return listings
+
 # ── Card builders ─────────────────────────────────────────────────────────────
 
 def build_card_listings(l, position):
@@ -237,9 +272,13 @@ def build_card_listings(l, position):
     if l["units"]:
         stats.append(f'<div class="listing-stat"><span class="stat-value">{l["units"]}</span><span class="stat-label">Units</span></div>')
 
+    # Land/commercial have no bed count. Use 0 (not "—") so the page's JS
+    # bed filter gets a real number instead of NaN and filters them out.
+    beds_attr = l["beds"] if l["beds"] != "—" else "0"
+
     return f"""
         <!-- {l["street"]} -->
-        <article class="listing-card reveal" data-city="{l["city_key"]}" data-price="{l["price_raw"]}" data-beds="{l["beds"]}" data-status="{l["status"]}">
+        <article class="listing-card reveal" data-city="{l["city_key"]}" data-price="{l["price_raw"]}" data-beds="{beds_attr}" data-status="{l["status"]}">
           <div class="listing-card-photo">
             {img_tag}
             <span class="listing-badge {l["badge_cls"]}">{l["badge_label"]}</span>
@@ -371,7 +410,7 @@ def inject(listings, target):
         re.escape(start_marker) + r".*?" + re.escape(end_marker),
         re.DOTALL
     )
-    updated = pattern.sub(new_block, html)
+    updated = pattern.sub(lambda m: new_block, html)
 
     # Update schema numberOfItems
     updated = re.sub(
@@ -395,7 +434,7 @@ def inject(listings, target):
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
-    print(f"Fetching {IDX_URL} ...")
+    print(f"Fetching {IDX_URL} (all pages) ...")
     listings = fetch_listings()
 
     if not listings:
